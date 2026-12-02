@@ -4,22 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-memory"
-version = "0.1.0"
-description = "Portable, user-owned AI memory service backed by an Obsidian-readable Markdown vault and SQLite FTS5"
-requires-python = ">=3.12"
+version = "2.0.0"
+description = "Mnemo v2 — Git-synced Original Markdown vault + Hybrid RAG (sqlite-vec + FTS5) + 4-tool MCP"
+requires-python = ">=3.11"
 dependencies = [
     "PyYAML>=6.0.2",
-    "jsonschema>=4.23.0",
 ]
 
 [project.optional-dependencies]
+server = [
+    "fastembed>=0.3.6",
+    "sqlite-vec>=0.1.6",
+]
 dev = [
     "pytest>=8.3.0",
+    "sqlite-vec>=0.1.6",
 ]
 
 [project.scripts]
-ai-memory = "ai_memory.cli:main"
-mnemo-sync = "ai_memory.client_sync.cli:main"
+mnemo = "mnemo.cli:main"
+ai-memory = "mnemo.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -27,6 +31,3 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-
-[tool.setuptools.package-data]
-ai_memory = ["web/*.html", "web/*.css", "web/*.js"]

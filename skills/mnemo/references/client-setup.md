@@ -47,3 +47,15 @@ Configure a scoped profile (`owner`, `work`, or `personal`) via the SSH stdio br
    - `logs/YYYY-MM.md`
    - `archive/forget_gate.md`
 3. Start in `sync_mode: manual` and sync changed files to `ai-memory` via `sync_document` whenever MCP is available on that machine before opting a domain into `sync_mode: auto_on_checkpoint`. If MCP is offline or unavailable, local edits stay safely in `~/Documents/<domain>/` until the next sync.
+
+## 4. Optional: Enable Deterministic Sync v2 (`mnemo-sync`)
+
+For fast, out-of-model background/CLI uploads without LLM base64 round trips:
+
+1. Enable Sync v2 on the server (`AI_MEMORY_SYNC_V2_ENABLED=1`, `AI_MEMORY_SYNC_V2_BATCH_ENABLED=1`) and register the domain/device with a restricted Sync v2 client token.
+2. Enroll the local folder once:
+   ```bash
+   mnemo-sync enroll --root ~/Documents/<domain> --scope-id personal \
+     --transport-kind ssh_bridge --host-alias <your-ssh-host-alias> --profile <sync-profile>
+   ```
+3. Run `mnemo-sync run --once` or `mnemo-sync status --json` (or install the per-user background runner via `scripts/install-sync-client.ps1` on Windows / `scripts/install_sync_client.py` on Linux).

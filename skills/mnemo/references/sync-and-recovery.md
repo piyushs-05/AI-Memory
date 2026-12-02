@@ -2,7 +2,17 @@
 
 ## Overview
 
-Sync transfers **only changed Markdown files** from `<memory_root>/<domain>/` into the configured AI Memory `scope_id` using the MCP `sync_document` tool.
+Sync transfers **only changed files** from `<memory_root>/<domain>/` into the configured AI Memory `scope_id`.
+
+### Preferred: Sync v2 (`mnemo-sync`, out-of-model deterministic transfer)
+
+When a domain is enrolled in `mnemo-sync` and Sync v2 is enabled on the server (`AI_MEMORY_SYNC_V2_ENABLED=1`):
+- Run `mnemo-sync run --once --domain <domain_id>` to trigger an upload pass, or `mnemo-sync status --json` to inspect compact queue counts (`<= 2 KiB`, zero file bytes in model context).
+- `mnemo-sync` owns hashing, WAL + `synchronous=FULL` queueing, CAS (`write_version`), batched commits, inline UTF-8 extraction (`<= 256 KiB`), and retries. Do not generate base64 or re-implement upload loops in the LLM.
+
+### Fallback: v1 MCP `sync_document` (when Sync v2 is not enrolled)
+
+Uses the MCP `sync_document` tool for changed Markdown files:
 
 ```text
 conversation turn

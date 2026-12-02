@@ -53,8 +53,9 @@ On every turn where this skill is active:
    - Prefer `answer_memory(query)` for concise cited answers, `search_memory` / `catalog_page` for discovery, and `read_page` / `read_document` only for selected relevant IDs.
 7. **Sync only changed files at checkpoint:**
    - Only sync when the user explicitly requests a sync, or when `sync_mode: auto_on_checkpoint` is opted in for this exact `(memory_root, domain, scope_id)`.
-   - Hash candidate Markdown files, compare against `.ai-memory-sync.json`, and send **only changed files** via `sync_document` with `idempotency_key: "sync:<source_key>:<sha256>"`.
-   - Emit a per-file report showing `created` / `updated` / `unchanged` / `conflict` / `error`, remote `document_id`, and `revision`.
+   - **Preferred (Sync v2, when domain is enrolled in `mnemo-sync`):** Delegate file transfer out of model context by running `mnemo-sync run --once --domain <domain_id>` (or check `mnemo-sync status --json`). Never generate base64 payloads or duplicate the transfer loop in model context when `mnemo-sync` is enrolled.
+   - **Fallback (v1 MCP `sync_document`, when Sync v2 is not enrolled):** Hash candidate Markdown files, compare against `.ai-memory-sync.json`, and send **only changed files** via `sync_document` with `idempotency_key: "sync:<source_key>:<sha256>"`.
+   - Emit a compact per-file or domain status report showing `created` / `updated` / `unchanged` / `conflict` / `error`, remote `document_id`, and `write_version` / `revision`.
 
 ## Failure, Conflict & Deletion Guardrails
 

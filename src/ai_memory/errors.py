@@ -30,6 +30,13 @@ ERROR_CODES = frozenset(
         "document_hash_mismatch",
         "document_revision_conflict",
         "metrics_forbidden",
+        # Sync v2 codes
+        "too_large",
+        "rate_limited",
+        "migration_required",
+        "receipt_expired",
+        "repair_required",
+        "forbidden",
     }
 )
 
@@ -90,4 +97,10 @@ _DEFAULT_HTTP_STATUS: dict[str, int] = {
     "document_hash_mismatch": 400,
     "document_revision_conflict": 409,
     "metrics_forbidden": 403,
+    "too_large": 413,
+    "rate_limited": 429,
+    "migration_required": 409,
+    "receipt_expired": 410,
+    "repair_required": 409,
+    "forbidden": 403,
 }

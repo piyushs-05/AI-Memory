@@ -276,3 +276,19 @@ After connecting an agent, test with:
   systemctl --user restart ai-memory.service
   curl -fsS http://127.0.0.1:8765/health
   ```
+
+---
+
+## 9. Deterministic Sync v2 (`mnemo-sync`, Optional / Feature-Flagged)
+
+Sync v2 replaces LLM-in-the-loop file uploads with a deterministic local Python client (`mnemo-sync`) communicating over a constrained SSH JSON-lines bridge (`scripts/sync_bridge.py`) to loopback `/v2/sync/{hello,plan,apply,receipts,status}` with batched `synchronous=FULL` journaling (`records/sync-journal.sqlite3`) and inline UTF-8 extraction for small Markdown/text files (`<= 256 KiB`).
+
+- **Server feature flags (off by default):** set `AI_MEMORY_SYNC_V2_ENABLED=1` and `AI_MEMORY_SYNC_V2_BATCH_ENABLED=1` in the `ai-memory.service` environment to enable `/v2/sync/*`.
+- **Client CLI commands:**
+  - `mnemo-sync enroll --root <dir> --scope-id personal --transport-kind ssh_bridge --host-alias <alias> --profile <profile>`
+  - `mnemo-sync run --once` / `mnemo-sync daemon --interval 300`
+  - `mnemo-sync status --json` / `mnemo-sync doctor` / `mnemo-sync pause --domain <id>` / `mnemo-sync resume --domain <id>` / `mnemo-sync resolve --operation <id>`
+- **Per-user background installers (explicit opt-in):**
+  - Windows Task Scheduler: `.\scripts\install-sync-client.ps1 -Action install|status|uninstall`
+  - Linux systemd user service: `python3 scripts/install_sync_client.py install|status|uninstall`
+

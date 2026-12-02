@@ -11,6 +11,7 @@ from typing import Any
 from .core import MemoryCore
 from .errors import MemoryServiceError
 from .mcp_server import handle_jsonrpc
+from .sync_models import MAX_PLAN_BYTES, loads_strict_json
 from .ui_auth import BrowserAuth, check_browser_origin
 
 MAX_REQUEST_BYTES = 32 * 1024 * 1024  # 32 MiB cap
@@ -54,11 +55,15 @@ def make_http_server(core: MemoryCore, *, host: str | None = None, port: int | N
             self.end_headers()
             self.wfile.write(body)
 
-        def _read_json(self) -> dict[str, Any]:
+        def _read_json(self, *, max_bytes: int = MAX_REQUEST_BYTES, strict: bool = False) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > MAX_REQUEST_BYTES:
-                raise MemoryServiceError("validation_failed", "Invalid or oversized request body")
+            if length <= 0:
+                raise MemoryServiceError("validation_failed", "Invalid or empty request body")
+            if length > max_bytes:
+                raise MemoryServiceError("too_large", f"Request body ({length} bytes) exceeds limit ({max_bytes} bytes)")
             raw = self.rfile.read(length)
+            if strict:
+                return loads_strict_json(raw)
             try:
                 parsed = json.loads(raw.decode("utf-8"))
             except Exception as exc:
@@ -107,7 +112,14 @@ def make_http_server(core: MemoryCore, *, host: str | None = None, port: int | N
                     check_browser_origin(self.headers)
                     token = browser_auth.token(self.headers.get("Cookie"))
                 client = core.access.authenticate(token)
-                body = self._read_json()
+                is_sync_v2 = self.path.startswith("/v2/sync/")
+                if self.path == "/v2/sync/apply":
+                    limit = core.config.sync_v2_max_request_bytes
+                elif self.path == "/v2/sync/plan":
+                    limit = MAX_PLAN_BYTES
+                else:
+                    limit = MAX_REQUEST_BYTES
+                body = self._read_json(max_bytes=limit, strict=is_sync_v2)
                 body_read = True
                 if self.path == "/v1/ui/ticket":
                     self._send_json(HTTPStatus.OK, {"ticket": browser_auth.issue(token), "expires_in": 60})
@@ -118,6 +130,25 @@ def make_http_server(core: MemoryCore, *, host: str | None = None, port: int | N
                     {"ok": False, "error": exc.to_dict(), "policy_version": core.config.policy_version},
                     close_conn=not body_read,
                 )
+                return
+
+            if self.path.startswith("/v2/sync/"):
+                try:
+                    if self.path == "/v2/sync/hello":
+                        data = core.sync_v2.hello(client=client, payload=body)
+                    elif self.path == "/v2/sync/plan":
+                        data = core.sync_v2.plan(client=client, payload=body)
+                    elif self.path == "/v2/sync/apply":
+                        data = core.sync_v2.apply(client=client, payload=body)
+                    elif self.path == "/v2/sync/receipts":
+                        data = core.sync_v2.receipts(client=client, payload=body)
+                    elif self.path == "/v2/sync/status":
+                        data = core.sync_v2.status(client=client, payload=body)
+                    else:
+                        raise MemoryServiceError("not_found_or_unavailable", "Unknown sync v2 endpoint")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
+                except MemoryServiceError as exc:
+                    self._send_json(exc.http_status, {"ok": False, "error": exc.to_dict()})
                 return
 
             if self.path == "/v1/ui/session":

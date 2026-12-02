@@ -261,6 +261,22 @@ class MemoryIndex:
                 self._conn.execute("ALTER TABLE records ADD COLUMN excerpt_version TEXT NOT NULL DEFAULT ''")
             if "source_key" not in rec_cols:
                 self._conn.execute("ALTER TABLE records ADD COLUMN source_key TEXT")
+            if "domain_id" not in rec_cols:
+                self._conn.execute("ALTER TABLE records ADD COLUMN domain_id TEXT")
+            if "content_version" not in rec_cols:
+                self._conn.execute("ALTER TABLE records ADD COLUMN content_version INTEGER NOT NULL DEFAULT 1")
+            if "write_version" not in rec_cols:
+                self._conn.execute("ALTER TABLE records ADD COLUMN write_version INTEGER NOT NULL DEFAULT 1")
+            job_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "next_attempt_at" not in job_cols:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN next_attempt_at TEXT")
+            self._conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_records_v2_source_key
+                ON records(scope_id, domain_id, source_key)
+                WHERE kind = 'document' AND domain_id IS NOT NULL AND source_key IS NOT NULL AND archived = 0
+                """
+            )
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_records_scope_source_key
@@ -343,14 +359,18 @@ class MemoryIndex:
         tags = extract_tags(meta)
         folder = derive_relative_folder(self._config.vault_dir, file_path)
         source_key = meta.get("source_key") if isinstance(meta.get("source_key"), str) and meta.get("source_key").strip() else None
+        domain_id = meta.get("domain_id") if isinstance(meta.get("domain_id"), str) and meta.get("domain_id").strip() else None
+        content_version = int(meta.get("content_version") or 1)
+        write_version = int(meta.get("write_version") or 1)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO records(
                     id, kind, record_type, scope_id, project_id, title, status, origin,
                     revision, file_path, content_hash, archived, recorded_at, updated_at,
-                    metadata_json, body_text, short_description, folder, tags_json, excerpt_version, source_key
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    metadata_json, body_text, short_description, folder, tags_json, excerpt_version,
+                    source_key, domain_id, content_version, write_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     kind=excluded.kind,
                     record_type=excluded.record_type,
@@ -371,7 +391,10 @@ class MemoryIndex:
                     folder=excluded.folder,
                     tags_json=excluded.tags_json,
                     excerpt_version=excluded.excerpt_version,
-                    source_key=excluded.source_key
+                    source_key=excluded.source_key,
+                    domain_id=excluded.domain_id,
+                    content_version=excluded.content_version,
+                    write_version=excluded.write_version
                 """,
                 (
                     record_id,
@@ -395,6 +418,9 @@ class MemoryIndex:
                     json.dumps(tags, ensure_ascii=False),
                     EXCERPT_VERSION,
                     source_key,
+                    domain_id,
+                    content_version,
+                    write_version,
                 ),
             )
             self._conn.execute("DELETE FROM records_fts WHERE id = ?", (record_id,))
@@ -447,16 +473,35 @@ class MemoryIndex:
             return self._row_to_record(row)
 
     def find_document_by_source_key(self, scope_id: str, source_key: str) -> dict[str, Any] | None:
-        """Find an active (non-archived) document uniquely by (scope_id, source_key)."""
+        """Find an active (non-archived) legacy document uniquely by (scope_id, source_key)."""
         with self._lock:
             row = self._conn.execute(
                 """
                 SELECT * FROM records
                 WHERE kind = 'document' AND lower(scope_id) = lower(?) AND source_key = ? AND archived = 0
-                ORDER BY updated_at DESC
+                ORDER BY (domain_id IS NOT NULL) ASC, updated_at DESC
                 LIMIT 1
                 """,
                 (scope_id, source_key),
+            ).fetchone()
+            if not row:
+                return None
+            return self._row_to_record(row)
+
+    def find_document_by_domain_source_key(
+        self, scope_id: str, domain_id: str, source_key: str, *, include_archived: bool = False
+    ) -> dict[str, Any] | None:
+        """Find a v2 document uniquely by (scope_id, domain_id, source_key)."""
+        arch_clause = "" if include_archived else " AND archived = 0"
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT * FROM records
+                WHERE kind = 'document' AND lower(scope_id) = lower(?) AND domain_id = ? AND source_key = ?{arch_clause}
+                ORDER BY archived ASC, updated_at DESC
+                LIMIT 1
+                """,
+                (scope_id, domain_id, source_key),
             ).fetchone()
             if not row:
                 return None
@@ -1494,6 +1539,27 @@ class MemoryIndex:
             out.append(item)
         return out
 
+    def list_due_jobs(self, *, now_iso: str | None = None, limit: int = 25) -> list[dict[str, Any]]:
+        """List pending and due retry_wait jobs bounded by limit (prevents busy retry loops)."""
+        now = now_iso or utc_now_iso()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status = 'pending'
+                   OR (status = 'retry_wait' AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                (now, limit),
+            ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["payload"] = json.loads(item.pop("payload_json"))
+            out.append(item)
+        return out
+
     def update_job_status(
         self,
         job_id: str,
@@ -1502,17 +1568,18 @@ class MemoryIndex:
         last_error: str | None = None,
         inc_attempts: bool = False,
         lease_until: str | None = None,
+        next_attempt_at: str | None = None,
     ) -> None:
         with self._lock:
             if inc_attempts:
                 self._conn.execute(
-                    "UPDATE jobs SET status=?, attempts=attempts+1, lease_until=?, last_error=?, updated_at=? WHERE job_id=?",
-                    (status, lease_until, last_error, utc_now_iso(), job_id),
+                    "UPDATE jobs SET status=?, attempts=attempts+1, lease_until=?, last_error=?, next_attempt_at=?, updated_at=? WHERE job_id=?",
+                    (status, lease_until, last_error, next_attempt_at, utc_now_iso(), job_id),
                 )
             else:
                 self._conn.execute(
-                    "UPDATE jobs SET status=?, lease_until=?, last_error=?, updated_at=? WHERE job_id=?",
-                    (status, lease_until, last_error, utc_now_iso(), job_id),
+                    "UPDATE jobs SET status=?, lease_until=?, last_error=?, next_attempt_at=?, updated_at=? WHERE job_id=?",
+                    (status, lease_until, last_error, next_attempt_at, utc_now_iso(), job_id),
                 )
             self._conn.commit()
 
@@ -1587,6 +1654,9 @@ class MemoryIndex:
             "folder": row["folder"] if "folder" in keys else None,
             "tags": json.loads(row["tags_json"]) if "tags_json" in keys and row["tags_json"] else [],
             "source_key": row["source_key"] if "source_key" in keys else None,
+            "domain_id": row["domain_id"] if "domain_id" in keys else None,
+            "content_version": int(row["content_version"]) if "content_version" in keys and row["content_version"] else 1,
+            "write_version": int(row["write_version"]) if "write_version" in keys and row["write_version"] else 1,
             "metadata": json.loads(row["metadata_json"]),
             "body": row["body_text"],
         }

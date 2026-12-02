@@ -25,6 +25,7 @@ class ClientIdentity:
     allowed_scopes: tuple[str, ...]
     can_write: bool = True
     can_forget: bool = False
+    allowed_operations: tuple[str, ...] | None = None
 
 
 def hash_token(token: str) -> str:
@@ -53,11 +54,13 @@ class AccessPolicy:
         allowed_scopes: list[str],
         can_write: bool = True,
         can_forget: bool = False,
+        allowed_operations: list[str] | None = None,
     ) -> tuple[ClientIdentity, str]:
         """Create a new client credential; returns (identity, plaintext_token_once)."""
         raw = self._load_raw()
         client_id = new_id("cli")
         token = f"aim_{secrets.token_urlsafe(32)}"
+        norm_ops = sorted(set(allowed_operations)) if allowed_operations is not None else None
         entry = {
             "client_id": client_id,
             "label": label,
@@ -65,6 +68,7 @@ class AccessPolicy:
             "allowed_scopes": sorted(set(allowed_scopes)),
             "can_write": bool(can_write),
             "can_forget": bool(can_forget),
+            "allowed_operations": norm_ops,
             "created_at": utc_now_iso(),
             "revoked": False,
         }
@@ -83,6 +87,7 @@ class AccessPolicy:
                 allowed_scopes=tuple(entry["allowed_scopes"]),
                 can_write=entry["can_write"],
                 can_forget=entry["can_forget"],
+                allowed_operations=tuple(norm_ops) if norm_ops is not None else None,
             ),
             token,
         )
@@ -97,12 +102,14 @@ class AccessPolicy:
                 continue
             expected = entry.get("token_sha256", "")
             if expected and hmac.compare_digest(digest, expected):
+                raw_ops = entry.get("allowed_operations")
                 return ClientIdentity(
                     client_id=entry["client_id"],
                     label=entry["label"],
                     allowed_scopes=tuple(entry["allowed_scopes"]),
                     can_write=bool(entry.get("can_write", True)),
                     can_forget=bool(entry.get("can_forget", False)),
+                    allowed_operations=tuple(raw_ops) if isinstance(raw_ops, list) else None,
                 )
         raise MemoryServiceError("authentication_required", "Invalid or revoked bearer token")
 

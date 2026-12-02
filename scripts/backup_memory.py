@@ -27,6 +27,11 @@ def backup(data: Path, destination: Path) -> Path:
         if db.exists():
             with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as source, sqlite3.connect(snapshot) as copied:
                 source.backup(copied)
+        v2_snapshot = Path(temp) / "sync-journal.sqlite3"
+        v2_db = data / "records/sync-journal.sqlite3"
+        if v2_db.exists():
+            with sqlite3.connect(f"file:{v2_db}?mode=ro", uri=True) as v2_src, sqlite3.connect(v2_snapshot) as v2_dst:
+                v2_src.backup(v2_dst)
         partial = target.with_suffix(".partial")
         try:
             with tarfile.open(partial, "w:gz") as archive:
@@ -38,9 +43,17 @@ def backup(data: Path, destination: Path) -> Path:
                         continue
                     if relative.parts[0] == "runtime":
                         continue
+                    if relative.as_posix() in (
+                        "records/sync-journal.sqlite3",
+                        "records/sync-journal.sqlite3-wal",
+                        "records/sync-journal.sqlite3-shm",
+                    ):
+                        continue
                     archive.add(path, arcname=str(relative), recursive=False)
                 if snapshot.exists():
                     archive.add(snapshot, arcname="runtime/memory.sqlite3")
+                if v2_snapshot.exists():
+                    archive.add(v2_snapshot, arcname="records/sync-journal.sqlite3")
             os.replace(partial, target)
         finally:
             partial.unlink(missing_ok=True)

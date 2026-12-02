@@ -19,6 +19,7 @@ dev = [
 
 [project.scripts]
 ai-memory = "ai_memory.cli:main"
+mnemo-sync = "ai_memory.client_sync.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

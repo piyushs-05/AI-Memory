@@ -33,6 +33,14 @@ class MemoryConfig:
     answer_max_response_chars: int = 1_500
     metrics_retention_days: int = 30
     gemini_answer_scopes: tuple[str, ...] = ()
+    # Sync v2 feature flags and bounds (default disabled until explicitly enabled)
+    sync_v2_enabled: bool = False
+    sync_v2_batch_enabled: bool = False
+    sync_v2_max_batch_items: int = 32
+    sync_v2_max_batch_bytes: int = 8 * 1024 * 1024  # 8 MiB decoded combined
+    sync_v2_max_request_bytes: int = 36 * 1024 * 1024  # 36 MiB frame limit for 25 MiB base64
+    sync_v2_inline_text_max_bytes: int = 256 * 1024  # 256 KiB inline UTF-8 extraction
+    sync_v2_receipt_retention_days: int = 30
 
     @property
     def vault_dir(self) -> Path:
@@ -75,6 +83,14 @@ class MemoryConfig:
         return self.data_root / "records" / "attachments"
 
     @property
+    def sync_journal_path(self) -> Path:
+        return self.records_dir / "sync-journal.sqlite3"
+
+    @property
+    def sync_domains_path(self) -> Path:
+        return self.config_dir / "sync_domains.json"
+
+    @property
     def repo_schemas_dir(self) -> Path:
         return self.repo_root / "schemas"
 
@@ -95,6 +111,8 @@ class MemoryConfig:
         raw_answer_scopes = os.environ.get("AI_MEMORY_GEMINI_ANSWER_SCOPES", "")
         answer_scopes = tuple(s.strip().lower() for s in raw_answer_scopes.split(",") if s.strip())
         retention_days = int(os.environ.get("AI_MEMORY_METRICS_RETENTION_DAYS", "30"))
+        sync_v2_on = os.environ.get("AI_MEMORY_SYNC_V2_ENABLED", "").strip().lower() in ("1", "true", "yes")
+        sync_v2_batch_on = os.environ.get("AI_MEMORY_SYNC_V2_BATCH_ENABLED", "").strip().lower() in ("1", "true", "yes")
         return cls(
             data_root=resolved_data,
             repo_root=resolved_repo,
@@ -103,4 +121,6 @@ class MemoryConfig:
             http_port=int(os.environ.get("AI_MEMORY_PORT", "8765")),
             metrics_retention_days=max(1, retention_days),
             gemini_answer_scopes=answer_scopes,
+            sync_v2_enabled=sync_v2_on,
+            sync_v2_batch_enabled=sync_v2_batch_on,
         )

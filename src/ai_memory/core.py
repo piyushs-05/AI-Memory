@@ -57,6 +57,7 @@ from .index import MemoryIndex, scope_permitted
 from .journal import FileMutationOp, MutationJournal
 from .schemas import SchemaRegistry
 from .scopes import AreaRegistry, normalize_scope_id, sanitize_subpath
+from .sync_service import SyncService
 from .storage import (
     atomic_write_bytes,
     atomic_write_json,
@@ -138,14 +139,21 @@ class MemoryCore:
         self.provider: ConsolidationProvider = provider or StubConsolidationProvider()
         self.local_answer_provider = LocalExtractiveAnswerProvider()
         self.answer_provider: AnswerProvider | None = answer_provider
+        self.sync_v2 = SyncService(self)
 
-        # Startup crash recovery before serving content (Design Section 10)
+        # Startup crash recovery before serving content (Design Section 10 & Sync v2 Section 9)
         recovery = self.journal.recover_incomplete()
-        if recovery["recovered"] or recovery["needs_projection"]:
+        with self.journal.mutation_boundary():
+            v2_recovery = self.sync_v2.journal.recover(self.config.data_root)
+        if recovery["recovered"] or recovery["needs_projection"] or v2_recovery.rolled_forward or v2_recovery.projection_pending:
             self.index.rebuild_from_vault(self.config.vault_dir)
             self.refresh_derived_views()
             for mut_id in recovery["needs_projection"]:
                 self.journal.mark_completed(mut_id)
+            if v2_recovery.projection_pending:
+                for inc in self.sync_v2.journal.list_incomplete_items():
+                    if inc["item_id"] in v2_recovery.projection_pending:
+                        self.sync_v2.journal.mark_items_completed(inc["batch_id"], [inc["item_id"]])
         else:
             # Always reconcile vault on clean startup so manual Obsidian notes/edits are discovered (R12)
             reconciled = self.index.reconcile_vault(self.config.vault_dir)
@@ -155,6 +163,7 @@ class MemoryCore:
         self.index.recover_abandoned_jobs()
 
     def close(self) -> None:
+        self.sync_v2.close()
         self.index.close()
 
     # -- Unified Logical Dispatcher -------------------------------------------
@@ -181,6 +190,10 @@ class MemoryCore:
         try:
             if not isinstance(inp, dict):
                 raise MemoryServiceError("validation_failed", "Operation input must be a JSON object")
+
+            # Enforce restricted client operation allowlists (T09: sync-only tokens rejected on generic v1 tools)
+            if client.allowed_operations is not None and operation not in client.allowed_operations:
+                raise MemoryServiceError("forbidden", f"Client credential is not permitted to call '{operation}'")
 
             if operation == "open_context":
                 data = self.open_context(client=client, payload=inp)
@@ -2025,6 +2038,8 @@ class MemoryCore:
             "project_id": payload.get("project_id"),
             "title": title,
             "revision": 1,
+            "content_version": 1,
+            "write_version": 1,
             "original_attachment_path": str(att_path.relative_to(self.config.records_dir)),
             "original_filename": original_filename,
             "media_type": media_type,
@@ -2109,6 +2124,11 @@ class MemoryCore:
             raise MemoryServiceError("validation_failed", "'max_chars' must be a positive integer")
         max_chars = min(raw_max_chars, MAX_READ_DOC_MAX_CHARS)
 
+        if self.sync_v2.journal.is_document_fenced(doc_id):
+            raise MemoryServiceError(
+                "repair_required",
+                "Document has an unresolved sync v2 mutation fence and requires repair before reading",
+            )
         rec = self.index.reconcile_record_file(doc_id)
         if rec is None:
             raise MemoryServiceError("not_found_or_unavailable", "Document not found or unavailable")
@@ -2178,7 +2198,12 @@ class MemoryCore:
                 raise MemoryServiceError("validation_failed", "'page' must be a 1-based integer >= 1")
             page_num = raw_page
 
-        cache = read_extraction_cache(self.config, doc_id)
+        cache = read_extraction_cache(
+            self.config,
+            doc_id,
+            content_version=int(meta.get("content_version") or 1),
+            checksum_sha256=str(meta.get("checksum_sha256") or "") or None,
+        )
         if cache is None:
             raise MemoryServiceError(
                 "document_extraction_failed",
@@ -2378,6 +2403,8 @@ class MemoryCore:
             meta["size_bytes"] = len(raw_bytes)
             meta["source_key"] = source_key
             meta["revision"] = new_rev
+            meta["content_version"] = int(meta.get("content_version") or 1) + 1
+            meta["write_version"] = int(meta.get("write_version") or 1) + 1
             meta["updated_at"] = now
             meta["extraction_status"] = "pending"
             meta["page_count"] = None
@@ -2423,7 +2450,13 @@ class MemoryCore:
             job = self.index.enqueue_job(
                 job_id=new_id("job"),
                 job_type="extract_document",
-                payload={"document_id": doc_id, "scope_id": scope_id, "media_type": media_type},
+                payload={
+                    "document_id": doc_id,
+                    "scope_id": scope_id,
+                    "media_type": media_type,
+                    "content_version": meta["content_version"],
+                    "checksum_sha256": actual_sha,
+                },
             )
             self.journal.mark_completed(entry["mutation_id"])
             return {
@@ -2462,6 +2495,8 @@ class MemoryCore:
             "project_id": payload.get("project_id"),
             "title": title,
             "revision": 1,
+            "content_version": 1,
+            "write_version": 1,
             "original_attachment_path": str(att_path.relative_to(self.config.records_dir)),
             "original_filename": original_filename,
             "media_type": media_type,
@@ -2567,6 +2602,8 @@ class MemoryCore:
         meta["archived_at"] = utc_now_iso()
         meta["archived_reason"] = reason
         meta["revision"] = rec["revision"] + 1
+        if rec["kind"] == "document":
+            meta["write_version"] = int(meta.get("write_version") or rec.get("write_version") or 1) + 1
         meta["updated_at"] = utc_now_iso()
 
         rendered = render_markdown(meta, rec["body"])
@@ -2652,7 +2689,7 @@ class MemoryCore:
             )
             self.journal.mark_projecting(entry["mutation_id"])
 
-            # Delete document original binary & extraction cache if applicable (R14)
+            # Delete document original binary, versioned attachments, v2 journal payloads, and extraction cache (R14, T18)
             artifacts_removed: dict[str, bool] = {}
             if rec["kind"] == "document":
                 artifacts_removed = delete_document_artifacts(
@@ -2660,6 +2697,16 @@ class MemoryCore:
                     doc_id=record_id,
                     original_attachment_path=rec["metadata"].get("original_attachment_path"),
                 )
+                att_dir = self.config.attachments_dir
+                if att_dir.is_dir():
+                    for p in att_dir.rglob(f"{record_id}--v*"):
+                        if p.is_file():
+                            try:
+                                p.unlink()
+                                artifacts_removed["removed_original"] = True
+                            except OSError:
+                                pass
+                self.sync_v2.journal.purge_for_forget(record_id)
 
             self.index.delete_jobs_for_target(record_id)
             self.journal.delete_revision_history(record_id)

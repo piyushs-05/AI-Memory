@@ -9,10 +9,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .access import ClientIdentity
-from .documents import MAX_EXCERPT_CHARS_IN_NOTE, extract_document_content
+from .documents import (
+    EXTRACTOR_VERSION,
+    MAX_EXCERPT_CHARS_IN_NOTE,
+    extract_document_content,
+    render_document_companion_body,
+    versioned_extraction_cache_path,
+)
 from .frontmatter import content_hash, render_markdown
 from .ids import utc_now, utc_now_iso
 from .journal import FileMutationOp
+from .storage import atomic_write_json
 
 if TYPE_CHECKING:
     from .core import MemoryCore
@@ -59,17 +66,25 @@ class BackgroundWorker:
             try:
                 now = time.monotonic()
                 if now - self._last_reconcile >= self._reconcile_interval:
+                    self._core.index.recover_abandoned_jobs()
                     self._core.index.reconcile_vault(self._core.config.vault_dir)
                     self._last_reconcile = now
                 self.run_once()
-            except Exception:
-                pass
+            except Exception as exc:
+                try:
+                    self._core.index.set_meta(
+                        "last_worker_error",
+                        f"{utc_now_iso()}:{type(exc).__name__}",
+                    )
+                except Exception:
+                    pass
             self._stop_event.wait(self._poll_interval)
 
     def run_once(self) -> list[dict[str, Any]]:
-        """Process all currently pending/retry_wait jobs one at a time."""
+        """Process currently due pending/retry_wait jobs one at a time."""
         outcomes: list[dict[str, Any]] = []
-        jobs = self._core.index.list_jobs(status="pending") + self._core.index.list_jobs(status="retry_wait")
+        now_iso = utc_now_iso()
+        jobs = self._core.index.list_due_jobs(now_iso=now_iso, limit=25)
         for job in jobs:
             if job["attempts"] >= job["max_attempts"]:
                 self._core.index.update_job_status(
@@ -88,7 +103,10 @@ class BackgroundWorker:
 
     def _process_extract_document(self, job: dict[str, Any]) -> dict[str, Any]:
         job_id = job["job_id"]
-        doc_id = job["payload"]["document_id"]
+        payload = job["payload"]
+        doc_id = payload["document_id"]
+        expected_cv = payload.get("content_version")
+        expected_sha = payload.get("checksum_sha256")
         self._core.index.update_job_status(job_id, "running", inc_attempts=True, lease_until=self._lease_until_iso())
 
         rec = self._core.index.get_record(doc_id)
@@ -96,90 +114,105 @@ class BackgroundWorker:
             self._core.index.update_job_status(job_id, "completed", last_error="Document no longer exists")
             return {"job_id": job_id, "status": "skipped"}
 
-        meta = dict(rec["metadata"])
+        snap_meta = dict(rec["metadata"])
+        snap_cv = int(snap_meta.get("content_version") or rec.get("content_version") or 1)
+        snap_sha = str(snap_meta.get("checksum_sha256") or "")
+
+        # Pre-check fence before running potentially slow PDF/OCR extraction (I05, T08)
+        if (expected_cv is not None and snap_cv != int(expected_cv)) or (expected_sha and snap_sha != expected_sha):
+            self._core.index.update_job_status(job_id, "superseded", last_error="Superseded by newer content version")
+            return {"job_id": job_id, "document_id": doc_id, "status": "superseded"}
+
+        # Run extraction OUTSIDE global mutation lock
         result = extract_document_content(
             self._core.config,
             doc_id=doc_id,
-            original_attachment_path=meta["original_attachment_path"],
-            media_type=meta["media_type"],
+            original_attachment_path=snap_meta["original_attachment_path"],
+            media_type=snap_meta["media_type"],
         )
 
-        status = result["extraction_status"]
-        meta["extraction_status"] = status
-        if result.get("page_count") is not None:
-            meta["page_count"] = result["page_count"]
-        meta["revision"] = int(meta["revision"]) + 1
-        meta["updated_at"] = utc_now_iso()
-
-        excerpt_lines = [
-            f"# {meta['title']}",
-            "",
-            "## Metadata",
-            f"- Original filename: `{meta['original_filename']}`",
-            f"- Media type: `{meta['media_type']}`",
-            f"- Checksum (SHA-256): `{meta['checksum_sha256']}`",
-            f"- Extraction status: `{status}`",
-        ]
-        if meta.get("page_count"):
-            excerpt_lines.append(f"- Page count: `{meta['page_count']}`")
-        excerpt_lines.extend(["", "## Extracted Excerpts"])
-
-        pages = result.get("pages") or []
-        if pages:
-            budget = MAX_EXCERPT_CHARS_IN_NOTE
-            for p in pages:
-                if budget <= 0:
-                    break
-                chunk = p["text"][:budget]
-                excerpt_lines.append(f"\n### Page {p['page']}\n\n{chunk}")
-                budget -= len(chunk)
-        elif result.get("error"):
-            excerpt_lines.append(f"_Extraction failed: {result['error']}_")
-        else:
-            excerpt_lines.append("_No text extracted._")
-
-        new_body = "\n".join(excerpt_lines).rstrip() + "\n"
-        rendered = render_markdown(meta, new_body)
-        target_path = Path(rec["file_path"])
-
+        # Publication fence: reacquire global mutation boundary and verify content_version + checksum match (I05, T08)
         try:
-            self._core.journal.save_revision_snapshot(
-                record_id=doc_id,
-                revision=rec["revision"],
-                actor="system:worker",
-                reason="Document extraction update",
-                metadata=rec["metadata"],
-                body=rec["body"],
-                raw_markdown=target_path.read_text(encoding="utf-8") if target_path.exists() else "",
-            )
-            entry = self._core.journal.execute(
-                operation="extract_document",
-                ops=[
-                    FileMutationOp(
-                        path=target_path,
-                        action="write",
-                        after_content=rendered,
-                        expected_before_hash=rec["content_hash"],
+            with self._core.journal.mutation_boundary():
+                current = self._core.index.get_record(doc_id)
+                if current is None:
+                    self._core.index.update_job_status(job_id, "superseded", last_error="Document removed before publish")
+                    return {"job_id": job_id, "document_id": doc_id, "status": "superseded"}
+                cur_meta = dict(current["metadata"])
+                cur_cv = int(cur_meta.get("content_version") or current.get("content_version") or 1)
+                cur_sha = str(cur_meta.get("checksum_sha256") or "")
+                if cur_cv != snap_cv or cur_sha != snap_sha:
+                    self._core.index.update_job_status(
+                        job_id, "superseded", last_error="Stale extraction dropped at publication fence"
                     )
-                ],
-                metadata={"document_id": doc_id, "job_id": job_id},
-            )
-            self._core.journal.mark_projecting(entry["mutation_id"])
-            self._core.index.upsert_record(
-                record_id=doc_id,
-                kind="document",
-                meta=meta,
-                body=new_body,
-                file_path=target_path,
-                raw_hash=content_hash(rendered),
-            )
-            self._core.journal.mark_completed(entry["mutation_id"])
-            final_job_status = "failed" if status == "failed" else "completed"
-            self._core.index.update_job_status(job_id, final_job_status, last_error=result.get("error"))
-            return {"job_id": job_id, "document_id": doc_id, "extraction_status": status}
+                    return {"job_id": job_id, "document_id": doc_id, "status": "superseded"}
+
+                status = result["extraction_status"]
+                result_with_ver = {
+                    **result,
+                    "content_version": cur_cv,
+                    "checksum_sha256": cur_sha,
+                    "extractor_version": EXTRACTOR_VERSION,
+                }
+                atomic_write_json(
+                    versioned_extraction_cache_path(self._core.config, doc_id, cur_cv, cur_sha),
+                    result_with_ver,
+                )
+
+                # Extraction advances revision ONLY; never advances content_version or write_version (I05)
+                cur_meta["extraction_status"] = status
+                cur_meta["extractor_version"] = EXTRACTOR_VERSION
+                if result.get("page_count") is not None:
+                    cur_meta["page_count"] = result["page_count"]
+                cur_meta["revision"] = int(cur_meta["revision"]) + 1
+                cur_meta["updated_at"] = utc_now_iso()
+
+                new_body = render_document_companion_body(cur_meta, extraction_result=result)
+                rendered = render_markdown(cur_meta, new_body)
+                target_path = Path(current["file_path"])
+
+                self._core.journal.save_revision_snapshot(
+                    record_id=doc_id,
+                    revision=current["revision"],
+                    actor="system:worker",
+                    reason="Document extraction update",
+                    metadata=current["metadata"],
+                    body=current["body"],
+                    raw_markdown=target_path.read_text(encoding="utf-8") if target_path.exists() else "",
+                )
+                entry = self._core.journal.execute(
+                    operation="extract_document",
+                    ops=[
+                        FileMutationOp(
+                            path=target_path,
+                            action="write",
+                            after_content=rendered,
+                            expected_before_hash=current["content_hash"],
+                        )
+                    ],
+                    metadata={"document_id": doc_id, "job_id": job_id},
+                )
+                self._core.journal.mark_projecting(entry["mutation_id"])
+                self._core.index.upsert_record(
+                    record_id=doc_id,
+                    kind="document",
+                    meta=cur_meta,
+                    body=new_body,
+                    file_path=target_path,
+                    raw_hash=content_hash(rendered),
+                )
+                self._core.journal.mark_completed(entry["mutation_id"])
+                final_job_status = "failed" if status == "failed" else "completed"
+                self._core.index.update_job_status(job_id, final_job_status, last_error=result.get("error"))
+                return {"job_id": job_id, "document_id": doc_id, "extraction_status": status}
         except Exception as exc:
+            next_attempt = (utc_now() + timedelta(seconds=min(300, 2 ** (job["attempts"] + 1)))).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
             next_state = "failed" if job["attempts"] + 1 >= job["max_attempts"] else "retry_wait"
-            self._core.index.update_job_status(job_id, next_state, last_error=str(exc))
+            self._core.index.update_job_status(
+                job_id, next_state, last_error=str(exc), next_attempt_at=next_attempt if next_state == "retry_wait" else None
+            )
             return {"job_id": job_id, "document_id": doc_id, "error": str(exc)}
 
     def _process_consolidate_session(self, job: dict[str, Any]) -> dict[str, Any]:

@@ -22,8 +22,14 @@ MAX_CACHED_TEXT_CHARS = 200_000
 DEFAULT_READ_DOC_MAX_CHARS = 8_000
 MAX_READ_DOC_MAX_CHARS = 20_000
 MAX_READ_DOC_UTF8_BYTES = 65_536
+EXTRACTOR_VERSION = "2"
+INLINE_TEXT_MAX_BYTES = 256 * 1024  # 256 KiB
 
 _SOURCE_KEY_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,179}$")
+_INLINE_TEXT_MEDIA_TYPES = frozenset(
+    {"text/markdown", "text/plain", "text/x-markdown", "text/csv", "application/json"}
+)
+_INLINE_TEXT_EXTS = frozenset({".md", ".markdown", ".txt"})
 
 
 def normalize_source_key(raw_key: str | None) -> str:
@@ -50,25 +56,142 @@ def extraction_cache_path(config: MemoryConfig, doc_id: str) -> Path:
     return ensure_within(config.runtime_dir, config.runtime_dir / "extractions" / f"{doc_id}.json")
 
 
-def read_extraction_cache(config: MemoryConfig, doc_id: str) -> dict[str, Any] | None:
-    """Load bounded extraction cache JSON for a document if present."""
-    path = extraction_cache_path(config, doc_id)
-    if not path.is_file():
-        return None
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
+def versioned_extraction_cache_path(
+    config: MemoryConfig, doc_id: str, content_version: int, checksum_sha256: str
+) -> Path:
+    short_hash = checksum_sha256[:16]
+    return ensure_within(
+        config.runtime_dir,
+        config.runtime_dir / "extractions" / f"{doc_id}--v{content_version}--{short_hash}.json",
+    )
+
+
+def read_extraction_cache(
+    config: MemoryConfig,
+    doc_id: str,
+    *,
+    content_version: int | None = None,
+    checksum_sha256: str | None = None,
+) -> dict[str, Any] | None:
+    """Load bounded extraction cache JSON for a document (prefers version-bound cache when provided)."""
+    candidates: list[Path] = []
+    if content_version is not None and checksum_sha256:
+        candidates.append(versioned_extraction_cache_path(config, doc_id, content_version, checksum_sha256))
+    candidates.append(extraction_cache_path(config, doc_id))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return None
 
 
 def invalidate_extraction_cache(config: MemoryConfig, doc_id: str) -> bool:
-    """Remove any cached extraction output so updated document bytes are re-extracted cleanly."""
-    path = extraction_cache_path(config, doc_id)
-    if path.is_file():
-        path.unlink()
-        return True
-    return False
+    """Remove any cached extraction output (legacy and versioned) so updated bytes are re-extracted cleanly."""
+    removed = False
+    ext_dir = config.runtime_dir / "extractions"
+    if ext_dir.is_dir():
+        for p in ext_dir.glob(f"{doc_id}*.json"):
+            if p.name == f"{doc_id}.json" or p.name.startswith(f"{doc_id}--"):
+                try:
+                    p.unlink()
+                    removed = True
+                except OSError:
+                    pass
+    return removed
+
+
+def is_inline_text_eligible(raw_bytes: bytes, media_type: str, filename: str, *, max_bytes: int = INLINE_TEXT_MAX_BYTES) -> bool:
+    if len(raw_bytes) > max_bytes:
+        return False
+    mt = (media_type or "").split(";", 1)[0].strip().lower()
+    ext = Path(filename or "").suffix.lower()
+    return mt in _INLINE_TEXT_MEDIA_TYPES or ext in _INLINE_TEXT_EXTS
+
+
+def extract_inline_text_bytes(
+    *,
+    doc_id: str,
+    raw_bytes: bytes,
+    checksum_sha256: str,
+    content_version: int,
+) -> dict[str, Any]:
+    """
+    Deterministic strict UTF-8 inline extraction for small text/Markdown documents (Sync v2 Section 10).
+    Invalid UTF-8 yields extraction_status='failed' without rewriting original bytes.
+    """
+    try:
+        decoded = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        return {
+            "doc_id": doc_id,
+            "content_version": content_version,
+            "checksum_sha256": checksum_sha256,
+            "extractor_version": EXTRACTOR_VERSION,
+            "extraction_status": "failed",
+            "page_count": None,
+            "pages": [],
+            "extracted_at": utc_now_iso(),
+            "error": f"Invalid UTF-8 text: {exc.reason}",
+        }
+    text = decoded[:MAX_CACHED_TEXT_CHARS]
+    return {
+        "doc_id": doc_id,
+        "content_version": content_version,
+        "checksum_sha256": checksum_sha256,
+        "extractor_version": EXTRACTOR_VERSION,
+        "extraction_status": "extracted",
+        "page_count": 1,
+        "pages": [{"page": 1, "text": text}],
+        "extracted_at": utc_now_iso(),
+        "error": None,
+    }
+
+
+def render_document_companion_body(
+    meta: dict[str, Any], *, extraction_result: dict[str, Any] | None = None
+) -> str:
+    """Render deterministic Markdown companion body for a document record."""
+    status = str(meta.get("extraction_status") or "pending")
+    lines = [
+        f"# {meta['title']}",
+        "",
+        "## Metadata",
+    ]
+    if meta.get("source_key"):
+        lines.append(f"- Source key: `{meta['source_key']}`")
+    if meta.get("domain_id"):
+        lines.append(f"- Domain ID: `{meta['domain_id']}`")
+    lines.extend(
+        [
+            f"- Original filename: `{meta['original_filename']}`",
+            f"- Media type: `{meta['media_type']}`",
+            f"- Checksum (SHA-256): `{meta['checksum_sha256']}`",
+            f"- Extraction status: `{status}`",
+        ]
+    )
+    if meta.get("page_count"):
+        lines.append(f"- Page count: `{meta['page_count']}`")
+    if extraction_result is not None:
+        lines.extend(["", "## Extracted Excerpts"])
+        pages = extraction_result.get("pages") or []
+        if pages:
+            budget = MAX_EXCERPT_CHARS_IN_NOTE
+            for p in pages:
+                if budget <= 0:
+                    break
+                chunk = str(p.get("text") or "")[:budget]
+                lines.append(f"\n### Page {p['page']}\n\n{chunk}")
+                budget -= len(chunk)
+        elif extraction_result.get("error"):
+            lines.append(f"_Extraction failed: {extraction_result['error']}_")
+        else:
+            lines.append("_No text extracted._")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def archive_attachment_revision(
@@ -125,10 +248,7 @@ def delete_document_artifacts(
             att_path.unlink()
             removed_original = True
 
-    cache_path = extraction_cache_path(config, doc_id)
-    if cache_path.is_file():
-        cache_path.unlink()
-        removed_cache = True
+    removed_cache = invalidate_extraction_cache(config, doc_id)
 
     return {"removed_original": removed_original, "removed_cache": removed_cache}
 
